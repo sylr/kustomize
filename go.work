@@ -1,4 +1,7 @@
-go 1.24.0
+// Use the minimum patch version to avoid an extra bump in downstream projects.
+go 1.26.0
+
+toolchain go1.26.5
 
 use (
 	./api
