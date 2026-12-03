@@ -86,33 +86,39 @@ func (kvl *loader) getAgeIdentities(sources []string) ([]age.Identity, error) {
 		return ids, nil
 	}
 
-	if len(sources) > 0 || len(AgeIdentityFiles) > 0 {
-		for _, path := range append(AgeIdentityFiles, sources...) {
-			if id := getSSHAgeIdentityFromCacheByPath(path); id != nil {
-				ids = append(ids, id)
-				continue
-			}
+	var ageErrs []error
 
-			path, err := filepath.Abs(os.ExpandEnv(path))
-			if err != nil {
-				return nil, err
-			}
-			content, err := kvl.ldr.Load(path)
-			if err != nil {
-				return nil, err
-			}
-			fd := bytes.NewBuffer(content)
-			id, err := age.ParseIdentities(fd)
-			if err != nil {
-				if id, err = parseSSHIdentity(path, content); err != nil {
-					continue
-				}
-			}
-			ids = append(ids, id...)
+	// Operator-supplied identity files (--age-identity) are read from the
+	// host filesystem, not through the build's loader, which may be
+	// sandboxed to the kustomization root.
+	fileIDs, errs, err := loadAgeIdentityFiles(AgeIdentityFiles)
+	if err != nil {
+		return nil, err
+	}
+	ids = append(ids, fileIDs...)
+	ageErrs = append(ageErrs, errs...)
+
+	// Identity sources declared in a kustomization go through the loader,
+	// so a kustomization cannot read files outside of what it is allowed to.
+	// They skip the path cache, which holds operator-supplied files; SSH keys
+	// are still cached by content, so a passphrase is asked for only once.
+	for _, path := range sources {
+		path, err := filepath.Abs(os.ExpandEnv(path))
+		if err != nil {
+			return nil, err
 		}
+		content, err := kvl.ldr.Load(path)
+		if err != nil {
+			return nil, err
+		}
+		srcIDs, err := parseAgeIdentities(path, content)
+		if err != nil {
+			ageErrs = append(ageErrs, err)
+			continue
+		}
+		ids = append(ids, srcIDs...)
 	}
 
-	var ageErrs []error
 	var paths []string
 	var globs = []string{
 		path.Join(os.Getenv("HOME"), ".ssh", "id_rsa") + "*",

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"filippo.io/age"
@@ -19,14 +20,102 @@ import (
 	yage "sylr.dev/yaml/age/v3"
 )
 
-type ageIdentityFiles map[string]age.Identity
+type ageIdentityFiles map[string][]age.Identity
 type ageIdentityCache map[[sha256.Size]byte]age.Identity
 
 var (
-	sshAgeIdentityFiles        ageIdentityFiles = make(ageIdentityFiles)
+	// ageIdentitiesByPath maps the absolute path of an operator-supplied
+	// file that cannot be read twice, such as a pipe, to its identities.
+	ageIdentitiesByPath        ageIdentityFiles = make(ageIdentityFiles)
 	sshAgeIdentitiesCache      ageIdentityCache = make(ageIdentityCache)
 	sshAgeIdentitiesCacheMutex sync.RWMutex     = sync.RWMutex{}
+
+	// ageIdentityFilesMutex serializes the reading of operator-supplied
+	// identity files, so that concurrent builds do not race to drain a pipe.
+	ageIdentityFilesMutex sync.Mutex
 )
+
+// loadAgeIdentityFiles reads and parses the operator-supplied identity
+// files from the host filesystem. A file that cannot be read is a fatal
+// error. A file that does not hold an age or SSH identity is returned in
+// errs, so the caller can report it if no identity is loaded at all.
+//
+// A file that is not a regular file, such as a pipe given with
+// --age-identity=<(cmd), is read once per process and its identities are
+// cached by path: the first read drains the pipe, so the next build would
+// read nothing. With <(cmd) the process inherits /dev/fd/N and keeps it open,
+// so the path names the same pipe for the life of the process. A caller that
+// closes such a file and gives a new one at the same path gets the cached
+// identities: there is no reliable way to tell two pipes apart (macOS reuses
+// pipe inode numbers, a named pipe keeps its inode), and probing a named pipe
+// can discard what its next writer sends. Regular files are read again on
+// each call, so a rotated key is picked up.
+func loadAgeIdentityFiles(paths []string) (ids []age.Identity, errs []error, err error) {
+	ageIdentityFilesMutex.Lock()
+	defer ageIdentityFilesMutex.Unlock()
+
+	for _, p := range paths {
+		p, err := filepath.Abs(os.ExpandEnv(p))
+		if err != nil {
+			return nil, nil, err
+		}
+		if cached := getAgeIdentitiesFromCacheByPath(p); cached != nil {
+			ids = append(ids, cached...)
+			continue
+		}
+		content, fi, err := readAgeIdentityFile(p)
+		if err != nil {
+			return nil, nil, err
+		}
+		fileIDs, err := parseAgeIdentities(p, content)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !fi.Mode().IsRegular() {
+			addAgeIdentitiesToCacheByPath(p, fileIDs)
+		}
+		ids = append(ids, fileIDs...)
+	}
+
+	return ids, errs, nil
+}
+
+// readAgeIdentityFile reads the file at path and returns its content and
+// the description of the file it was read from.
+func readAgeIdentityFile(path string) ([]byte, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	content, err := io.ReadAll(f)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return content, fi, nil
+}
+
+// parseAgeIdentities parses content as native age identities (X25519 or
+// post-quantum), and falls back to an SSH private key.
+func parseAgeIdentities(name string, content []byte) ([]age.Identity, error) {
+	ids, ageErr := age.ParseIdentities(bytes.NewReader(content))
+	if ageErr == nil {
+		return ids, nil
+	}
+	ids, sshErr := parseSSHIdentity(name, content)
+	if sshErr != nil {
+		return nil, fmt.Errorf("no age identity in %q: %v; %v", name, ageErr, sshErr)
+	}
+
+	return ids, nil
+}
 
 func decryptValueWithAge(value []byte, ids []age.Identity) ([]byte, error) {
 	if len(ids) == 0 {
@@ -151,7 +240,7 @@ func parseSSHIdentity(name string, pemBytes []byte) ([]age.Identity, error) {
 	// Only cache keys in interactive mode because we probably don't want to keep
 	// in memory unlocked ssh private keys.
 	if !NotInteractive {
-		addSSHAgeIdentityToCache(name, pemBytes, id)
+		addSSHAgeIdentityToCache(pemBytes, id)
 	}
 
 	return []age.Identity{id}, nil
@@ -197,15 +286,25 @@ func readPassphrase() ([]byte, error) {
 	return p, nil
 }
 
-func getSSHAgeIdentityFromCacheByPath(path string) age.Identity {
+func getAgeIdentitiesFromCacheByPath(path string) []age.Identity {
 	sshAgeIdentitiesCacheMutex.RLock()
 	defer sshAgeIdentitiesCacheMutex.RUnlock()
 
-	if id, ok := sshAgeIdentityFiles[path]; ok {
-		return id
-	}
+	return ageIdentitiesByPath[path]
+}
 
-	return nil
+func addAgeIdentitiesToCacheByPath(path string, ids []age.Identity) {
+	sshAgeIdentitiesCacheMutex.Lock()
+	defer sshAgeIdentitiesCacheMutex.Unlock()
+
+	ageIdentitiesByPath[path] = ids
+}
+
+func removeAgeIdentitiesFromCacheByPath(path string) {
+	sshAgeIdentitiesCacheMutex.Lock()
+	defer sshAgeIdentitiesCacheMutex.Unlock()
+
+	delete(ageIdentitiesByPath, path)
 }
 
 func getSSHAgeIdentityFromCache(pemBytes []byte) age.Identity {
@@ -221,12 +320,11 @@ func getSSHAgeIdentityFromCache(pemBytes []byte) age.Identity {
 	return nil
 }
 
-func addSSHAgeIdentityToCache(name string, pemBytes []byte, id age.Identity) {
+func addSSHAgeIdentityToCache(pemBytes []byte, id age.Identity) {
 	sha256 := sha256.Sum256(pemBytes)
 
 	sshAgeIdentitiesCacheMutex.Lock()
 	defer sshAgeIdentitiesCacheMutex.Unlock()
 
 	sshAgeIdentitiesCache[sha256] = id
-	sshAgeIdentityFiles[name] = id
 }
