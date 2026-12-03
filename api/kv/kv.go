@@ -52,9 +52,9 @@ func (kvl *loader) Load(
 	args types.KvPairSources) (all []types.Pair, err error) {
 	ids, err := kvl.getAgeIdentities(args.AgeIdentitySources)
 	if err != nil {
-		return nil, errors.WrapPrefixf(err, fmt.Sprintf(
+		return nil, errors.WrapPrefixf(err,
 			"age identity source files: %v",
-			args.AgeIdentitySources))
+			args.AgeIdentitySources)
 	}
 
 	pairs, err := kvl.keyValuesFromEnvFiles(args.EnvSources, ids)
